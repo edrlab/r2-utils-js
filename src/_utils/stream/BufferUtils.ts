@@ -9,7 +9,7 @@ import { BufferReadableStream } from "./BufferReadableStream";
 
 // import { PassThrough } from "stream";
 
-export function bufferToStream(buffer: Buffer): NodeJS.ReadableStream {
+export function bufferToStream(buffer: Buffer): BufferReadableStream {
 
     return new BufferReadableStream(buffer);
 
