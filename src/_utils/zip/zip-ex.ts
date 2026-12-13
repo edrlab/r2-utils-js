@@ -5,16 +5,31 @@
 // that can be found in the LICENSE file exposed on Github (readium) in the project repository.
 // ==LICENSE-END==
 
-import * as debug_ from "debug";
-import * as fs from "fs";
-import * as path from "path";
+import debug_ from "debug";
+import * as fs from "node:fs";
+import * as path from "node:path";
 
 import { IStreamAndLength, IZip, Zip } from "./zip";
 
 // import * as filehound from "filehound";
 // import { bufferToStream } from "../stream/BufferUtils";
 
+export interface IZipEntryMetadata {
+    entryLength: number;
+    isEntryCompressed: boolean;
+}
+
 const debug = debug_("r2:utils#zip/zip-ex");
+
+const containedPath = (rootPath: string, entryPath: string): string | undefined => {
+    try {
+        const root = fs.realpathSync(path.resolve(rootPath));
+        const full = fs.realpathSync(path.resolve(root, entryPath));
+        return full.startsWith(root + path.sep) ? full : undefined;
+    } catch {
+        return undefined;
+    }
+};
 
 // const files: string[] = await filehound.create()
 //     // .discard("node_modules")
@@ -22,31 +37,48 @@ const debug = debug_("r2:utils#zip/zip-ex");
 //     .paths(this.dirPath)
 //     // .ext([".epub", ".epub3", ".cbz"])
 //     .find();
-const scanDir = (rootDir: string, subRootDir: string): string[] => {
+// Symbolic links are followed (their target must be contained in rootDir), and
+// they are listed under the path they are reached through, not their target's path.
+// ancestors holds the resolved paths of the directories currently being scanned,
+// to break symbolic link cycles.
+const scanDir = (rootDir: string, subRootDir: string, ancestors: Set<string>): string[] => {
 
-    const dirPathNormalized = fs.realpathSync(rootDir);
+    const rootPath = path.resolve(rootDir);
 
-    const files = fs.readdirSync(subRootDir, { withFileTypes: true }).
-        filter((f) => f.isFile()).map((f) => path.join(subRootDir, f.name));
+    let adjustedFiles: string[] = [];
 
-    let adjustedFiles = files.map((file) => {
-        const filePathNormalized = fs.realpathSync(file);
+    for (const name of fs.readdirSync(subRootDir)) {
 
-        let relativeFilePath = filePathNormalized.replace(dirPathNormalized, "");
-        // debug(relativeFilePath);
+        const childPath = path.join(subRootDir, name);
 
-        if (relativeFilePath.indexOf("/") === 0 || relativeFilePath.indexOf("\\") === 0) {
-            relativeFilePath = relativeFilePath.substr(1);
+        const contained = containedPath(rootDir, childPath);
+        if (!contained) {
+            continue;
         }
 
-        return relativeFilePath;
-    });
+        let stats: fs.Stats;
+        try {
+            stats = fs.statSync(contained);
+        } catch {
+            continue; // e.g. dangling symbolic link target
+        }
 
-    const folders = fs.readdirSync(subRootDir, { withFileTypes: true }).
-        filter((f) => f.isDirectory()).map((f) => path.join(subRootDir, f.name));
-    for (const folder of folders) {
-        const subFiles = scanDir(rootDir, folder);
-        adjustedFiles = adjustedFiles.concat(subFiles);
+        if (stats.isDirectory()) {
+            if (ancestors.has(contained)) {
+                continue;
+            }
+            ancestors.add(contained);
+            const subFiles = scanDir(rootDir, childPath, ancestors);
+            ancestors.delete(contained);
+            adjustedFiles = adjustedFiles.concat(subFiles);
+            continue;
+        }
+
+        if (!stats.isFile()) {
+            continue;
+        }
+
+        adjustedFiles.push(path.relative(rootPath, path.resolve(childPath)).split(path.sep).join("/"));
     }
 
     return adjustedFiles;
@@ -60,6 +92,7 @@ export class ZipExploded extends Zip {
 
     private constructor(readonly dirPath: string) {
         super();
+        debug("constructor: ZipExploded -- " + dirPath);
     }
 
     public freeDestroy(): void {
@@ -75,38 +108,89 @@ export class ZipExploded extends Zip {
     }
 
     public hasEntry(entryPath: string): boolean {
-        return this.hasEntries()
-            && fs.existsSync(path.join(this.dirPath, entryPath));
+        const joined = path.join(this.dirPath, entryPath);
+        const contained = containedPath(this.dirPath, joined);
+        if (!this.hasEntries() || !contained) {
+            return false;
+        }
+        try {
+            return fs.statSync(contained).isFile();
+        } catch {
+            return false;
+        }
     }
 
     public async getEntries(): Promise<string[]> {
 
-        return new Promise<string[]>(async (resolve, _reject) => {
+        return new Promise<string[]>((resolve, _reject) => {
 
-            const deepFiles = scanDir(this.dirPath, this.dirPath);
+            const deepFiles = scanDir(this.dirPath, this.dirPath, new Set<string>([fs.realpathSync(this.dirPath)]));
             // debug(deepFiles);
             resolve(deepFiles);
         });
+    }
+
+    public entryMetadata(entryPath: string): IZipEntryMetadata | undefined {
+        // if (!this.hasEntry(entryPath)) {
+        //     return undefined;
+        // }
+
+        const joined = path.join(this.dirPath, entryPath);
+        const contained = containedPath(this.dirPath, joined);
+        if (!contained) {
+            return undefined;
+        }
+
+        let stats: fs.Stats;
+        try {
+            stats = fs.lstatSync(contained);
+        } catch {
+            return undefined;
+        }
+        if (!stats.isFile()) {
+            return undefined;
+        }
+
+        return {
+            entryLength: stats.size,
+            isEntryCompressed: false,
+        };
     }
 
     public async entryStreamPromise(entryPath: string): Promise<IStreamAndLength> {
 
         // debug(`entryStreamPromise: ${entryPath}`);
 
-        if (!this.hasEntries() || !this.hasEntry(entryPath)) {
+        // if (!this.hasEntries() || !this.hasEntry(entryPath)) {
+        //     // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
+        //     return Promise.reject("no such path in zip exploded: " + entryPath);
+        // }
+
+        const joined = path.join(this.dirPath, entryPath);
+        const contained = containedPath(this.dirPath, joined);
+        if (!contained) {
             // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
             return Promise.reject("no such path in zip exploded: " + entryPath);
         }
 
-        const fullPath = path.join(this.dirPath, entryPath);
-        const stats = fs.lstatSync(fullPath);
+        let stats: fs.Stats;
+        try {
+            stats = fs.lstatSync(contained);
+        } catch {
+            // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
+            return Promise.reject("no such path in zip exploded: " + entryPath);
+        }
+        if (!stats.isFile()) {
+            // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
+            return Promise.reject("not a file in zip exploded: " + entryPath);
+        }
 
         const streamAndLength: IStreamAndLength = {
             length: stats.size,
             reset: async () => {
                 return this.entryStreamPromise(entryPath);
             },
-            stream: fs.createReadStream(fullPath, { autoClose: false }),
+            stream: fs.createReadStream(contained, { autoClose: false }),
         };
 
         return Promise.resolve(streamAndLength);
