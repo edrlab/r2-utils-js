@@ -26,7 +26,7 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/readium/r2-utils-js.git"
+    "url": "git+https://github.com/edrlab/r2-utils-js.git"
   },
   "author": {
     "name": "Readium Foundation",
